@@ -1,0 +1,381 @@
+"""libcurl-impersonate backend: the request set-up shared by every platform.
+
+A platform supplies `CurlApi`, the raw calls into the library.
+"""
+
+import mem
+from ._backend import Backend, WireRequest, WireResponse
+from ._errors import BackendError
+
+_OPT_URL: int = 10002
+_OPT_PROXY: int = 10004
+_OPT_USERPWD: int = 10005
+_OPT_PROXYUSERPWD: int = 10006
+_OPT_ERRORBUFFER: int = 10010
+_OPT_POSTFIELDS: int = 10015
+_OPT_COOKIE: int = 10022
+_OPT_HTTPHEADER: int = 10023
+_OPT_CUSTOMREQUEST: int = 10036
+_OPT_NOBODY: int = 44
+_OPT_FOLLOWLOCATION: int = 52
+_OPT_SSL_VERIFYPEER: int = 64
+_OPT_CAINFO: int = 10065
+_OPT_SSL_VERIFYHOST: int = 81
+_OPT_HTTP_VERSION: int = 84
+_OPT_NOSIGNAL: int = 99
+_OPT_ACCEPT_ENCODING: int = 10102
+_OPT_POSTFIELDSIZE_LARGE: int = 30120
+_OPT_TIMEOUT_MS: int = 155
+_OPT_SUPPRESS_CONNECT_HEADERS: int = 265
+_OPT_PROTOCOLS_STR: int = 10318
+
+_INFO_RESPONSE_CODE: int = 2097154   # CURLINFO_LONG + 2
+_INFO_HTTP_VERSION: int = 2097198    # CURLINFO_LONG + 46
+_INFO_PRIMARY_IP: int = 1048608      # CURLINFO_STRING + 32
+
+_ERROR_SIZE: int = 256
+
+
+class CurlApi:
+    """The calls into libcurl-impersonate. Pointers and handles are plain ints."""
+
+    def load(self) -> None:
+        raise BackendError("no libcurl binding for this platform")
+
+    def easy_init(self) -> int:
+        return 0
+
+    def easy_reset(self, h: int) -> None:
+        pass
+
+    def easy_cleanup(self, h: int) -> None:
+        pass
+
+    def setopt(self, h: int, option: int, value: int) -> int:
+        return 2
+
+    def impersonate(self, h: int, target: int, default_headers: int) -> int:
+        return 2
+
+    def slist_append(self, head: int, line: int) -> int:
+        return 0
+
+    def slist_free(self, head: int) -> None:
+        pass
+
+    def perform(self, h: int) -> int:
+        return 2
+
+    def getinfo(self, h: int, info: int, out: int) -> int:
+        return 2
+
+    def strerror(self, code: int) -> int:
+        return 0
+
+    def version(self) -> int:
+        return 0
+
+    def system_trust(self, h: int) -> None:
+        """Make certificate verification use the system's trust store."""
+        pass
+
+    def attach_sinks(self, h: int) -> None:
+        """Arrange for the response headers and body to be collected."""
+        pass
+
+    def take_headers(self) -> list[u8]:
+        out: list[u8] = []
+        return out
+
+    def take_body(self) -> list[u8]:
+        out: list[u8] = []
+        return out
+
+
+def c_string(data: list[u8]) -> int:
+    """A NUL-terminated copy of `data` in native memory. Release with mem.free."""
+    n: int = len(data)
+    block: int = mem.alloc(n + 1)
+    for i in range(n):
+        mem.write_u8(block + i, int(data[i]))
+    return block
+
+
+def c_text(text: str) -> int:
+    """A NUL-terminated UTF-8 copy of `text` in native memory. Release with mem.free."""
+    raw: list[u8] = text.encode_utf8z()
+    return c_string(raw)
+
+
+def read_c_text(addr: int) -> str:
+    """Read a NUL-terminated ASCII string C owns. "" for a null pointer."""
+    if addr == 0:
+        return ""
+    out: list[str] = []
+    k: int = 0
+    while True:
+        b: int = mem.read_u8(addr + k)
+        if b == 0:
+            break
+        out.append(chr(b))
+        k += 1
+    return "".join(out)
+
+
+def _latin1(data: list[u8], start: int, end: int) -> str:
+    out: list[str] = []
+    for i in range(start, end):
+        out.append(chr(int(data[i])))
+    return "".join(out)
+
+
+def parse_header_block(raw: list[u8], res: WireResponse) -> None:
+    """Fill the reason and headers of `res` from the raw header bytes. When several
+    responses were received (100 Continue), only the last one is kept."""
+    n: int = len(raw)
+    start: int = 0
+    while start < n:
+        end: int = start
+        while end < n and int(raw[end]) != 10:
+            end += 1
+        stop: int = end
+        if stop > start and int(raw[stop - 1]) == 13:
+            stop -= 1
+        line: str = _latin1(raw, start, stop)
+        start = end + 1
+        if line == "":
+            continue
+        if line.startswith("HTTP/"):
+            res.header_names = []
+            res.header_values = []
+            res.reason = ""
+            first: int = line.find(" ")
+            if first >= 0:
+                rest: str = line[first + 1:]
+                second: int = rest.find(" ")
+                if second >= 0:
+                    res.reason = rest[second + 1:].strip()
+            continue
+        col: int = line.find(":")
+        if col > 0:
+            res.header_names.append(line[:col].strip())
+            res.header_values.append(line[col + 1:].strip())
+
+
+def _version_text(value: int) -> str:
+    if value == 1:
+        return "1.0"
+    if value == 2:
+        return "1.1"
+    if value == 3:
+        return "2"
+    if value == 30 or value == 31:
+        return "3"
+    return ""
+
+
+def http_version_value(name: str) -> int:
+    """The CURL_HTTP_VERSION_* number for a public name, -1 when unknown."""
+    if name == "":
+        return 0
+    if name == "v1":
+        return 2
+    if name == "v2":
+        return 3
+    if name == "v2tls":
+        return 4
+    if name == "v3":
+        return 30
+    if name == "v3only":
+        return 31
+    return -1
+
+
+class CurlBackend(Backend):
+    """Performs exchanges with one reused easy handle, so connections are kept alive."""
+    api: CurlApi
+    handle: int
+    loaded: bool
+    owned: list[int]   # native strings of the current request
+    target: str        # impersonation target of the cached connections
+
+    def __init__(self, api: CurlApi) -> None:
+        self.api = api
+        self.handle = 0
+        self.loaded = False
+        self.owned = []
+        self.target = ""
+
+    def _keep(self, block: int) -> int:
+        self.owned.append(block)
+        return block
+
+    def _set_text(self, option: int, value: str) -> int:
+        return self.api.setopt(self.handle, option, self._keep(c_text(value)))
+
+    def _open(self) -> None:
+        if not self.loaded:
+            self.api.load()
+            self.loaded = True
+        if self.handle == 0:
+            self.handle = self.api.easy_init()
+            if self.handle == 0:
+                raise BackendError("curl_easy_init failed")
+        else:
+            self.api.easy_reset(self.handle)
+
+    def version(self) -> str:
+        if not self.loaded:
+            self.api.load()
+            self.loaded = True
+        return read_c_text(self.api.version())
+
+    def close(self) -> None:
+        if self.handle != 0:
+            self.api.easy_cleanup(self.handle)
+            self.handle = 0
+
+    def perform(self, req: WireRequest) -> WireResponse:
+        # A kept connection carries the fingerprint it was opened with, so changing the
+        # target drops the connections.
+        if req.impersonate != self.target:
+            self.close()
+            self.target = req.impersonate
+        self._open()
+        res: WireResponse = WireResponse()
+        h: int = self.handle
+
+        if req.impersonate != "":
+            flag: int = 0
+            if req.default_headers:
+                flag = 1
+            rc: int = self.api.impersonate(h, self._keep(c_text(req.impersonate)), flag)
+            if rc != 0:
+                self._release(0)
+                res.error = -1
+                res.message = "unknown impersonation target: " + req.impersonate
+                return res
+
+        errbuf: int = self._keep(mem.alloc(_ERROR_SIZE + 1))
+        self.api.setopt(h, _OPT_ERRORBUFFER, errbuf)
+        self.api.setopt(h, _OPT_NOSIGNAL, 1)
+        self.api.setopt(h, _OPT_FOLLOWLOCATION, 0)
+        self.api.setopt(h, _OPT_SUPPRESS_CONNECT_HEADERS, 1)
+        failed: int = self._set_text(_OPT_PROTOCOLS_STR, "http,https")
+        failed = self._first(failed, self._set_text(_OPT_URL, req.url))
+
+        # "" asks libcurl to decode every encoding it supports. The Accept-Encoding header
+        # an impersonation target puts in its own place still wins over this.
+        failed = self._first(failed, self._set_text(_OPT_ACCEPT_ENCODING, ""))
+
+        if req.verify:
+            self.api.setopt(h, _OPT_SSL_VERIFYPEER, 1)
+            self.api.setopt(h, _OPT_SSL_VERIFYHOST, 2)
+            if req.ca_bundle != "":
+                failed = self._first(failed, self._set_text(_OPT_CAINFO, req.ca_bundle))
+            else:
+                self.api.system_trust(h)
+        else:
+            self.api.setopt(h, _OPT_SSL_VERIFYPEER, 0)
+            self.api.setopt(h, _OPT_SSL_VERIFYHOST, 0)
+
+        if req.timeout_ms > 0:
+            self.api.setopt(h, _OPT_TIMEOUT_MS, req.timeout_ms)
+
+        if req.http_version != "":
+            failed = self._first(failed, self.api.setopt(h, _OPT_HTTP_VERSION, http_version_value(req.http_version)))
+
+        if req.proxy != "":
+            failed = self._first(failed, self._set_text(_OPT_PROXY, req.proxy))
+        if req.proxy_username != "":
+            failed = self._first(failed, self._set_text(_OPT_PROXYUSERPWD, req.proxy_username + ":" + req.proxy_password))
+        if req.username != "":
+            failed = self._first(failed, self._set_text(_OPT_USERPWD, req.username + ":" + req.password))
+        if req.cookie != "":
+            failed = self._first(failed, self._set_text(_OPT_COOKIE, req.cookie))
+
+        verb: str = req.method
+        if verb == "HEAD":
+            self.api.setopt(h, _OPT_NOBODY, 1)
+        elif req.has_body:
+            self.api.setopt(h, _OPT_POSTFIELDSIZE_LARGE, len(req.body))
+            failed = self._first(failed, self.api.setopt(h, _OPT_POSTFIELDS, self._keep(c_string(req.body))))
+            if verb != "POST":
+                failed = self._first(failed, self._set_text(_OPT_CUSTOMREQUEST, verb))
+        elif verb != "GET":
+            failed = self._first(failed, self._set_text(_OPT_CUSTOMREQUEST, verb))
+
+        head: int = 0
+        expect: bool = False
+        for i in range(len(req.header_names)):
+            name: str = req.header_names[i]
+            value: str = req.header_values[i]
+            if name.lower() == "expect":
+                expect = True
+            line: str = name + ": " + value
+            if value == "":
+                line = name + ";"
+            head = self._add_line(head, line)
+        for gone in req.remove_headers:
+            if gone.lower() == "expect":
+                expect = True
+            head = self._add_line(head, gone + ":")
+        if req.has_body and not expect:
+            # Browsers never wait for "100 Continue".
+            head = self._add_line(head, "Expect:")
+        if head != 0:
+            failed = self._first(failed, self.api.setopt(h, _OPT_HTTPHEADER, head))
+
+        if failed != 0:
+            res.error = failed
+            res.message = "libcurl refused an option: " + read_c_text(self.api.strerror(failed))
+            self._release(head)
+            return res
+
+        self.api.attach_sinks(h)
+        code: int = self.api.perform(h)
+        raw_headers: list[u8] = self.api.take_headers()
+        res.body = self.api.take_body()
+
+        if code != 0:
+            res.error = code
+            res.message = read_c_text(errbuf)
+            if res.message == "":
+                res.message = read_c_text(self.api.strerror(code))
+            self._release(head)
+            return res
+
+        out: int = mem.alloc(8)
+        self.api.getinfo(h, _INFO_RESPONSE_CODE, out)
+        res.status = mem.read_i32(out)
+        mem.write_u64(out, 0)
+        self.api.getinfo(h, _INFO_HTTP_VERSION, out)
+        res.http_version = _version_text(mem.read_i32(out))
+        mem.write_u64(out, 0)
+        self.api.getinfo(h, _INFO_PRIMARY_IP, out)
+        res.primary_ip = read_c_text(mem.read_u64(out))
+        mem.free(out)
+
+        parse_header_block(raw_headers, res)
+        self._release(head)
+        return res
+
+    def _first(self, failed: int, rc: int) -> int:
+        if failed != 0:
+            return failed
+        return rc
+
+    def _add_line(self, head: int, line: str) -> int:
+        block: int = c_text(line)
+        out: int = self.api.slist_append(head, block)
+        mem.free(block)   # curl_slist_append copies
+        if out == 0:
+            return head
+        return out
+
+    def _release(self, head: int) -> None:
+        if head != 0:
+            self.api.slist_free(head)
+        for block in self.owned:
+            mem.free(block)
+        self.owned = []

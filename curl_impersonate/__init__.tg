@@ -1,0 +1,11 @@
+"""curl_impersonate: HTTP requests with a real browser's TLS and HTTP/2 fingerprint.
+
+A Tigr port of the request API of Python's curl_cffi on top of libcurl-impersonate.
+"""
+
+from ._backend import Backend, BackendFactory, WireRequest, WireResponse
+from ._curl_win import set_library_path, library_path
+from ._errors import RequestException, Timeout, ConnectError, SSLError, ProxyError, InvalidURL, TooManyRedirects, ImpersonateError, BackendError, HTTPError
+from ._session import Session, set_backend_factory, request, get, head, options, delete, post, put, patch
+from ._targets import resolve_target
+from ._types import Headers, Cookies, Response

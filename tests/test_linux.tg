@@ -1,0 +1,50 @@
+# Linux x86-64 smoke test against public services. Build with --target=linux and run with
+# LD_LIBRARY_PATH pointing at a directory that holds libcurl-impersonate.so.4.
+
+from curl_impersonate import RequestException, Response, Session, SSLError, get
+from curl_impersonate.linux import use_linux
+from tigr_json_value import SjVal, sj_get
+
+_failed: int = 0
+
+
+def check(name: str, condition: bool) -> None:
+    global _failed
+    if not condition:
+        _failed += 1
+        print("FAIL " + name)
+
+
+def ja4_of(target: str) -> str:
+    j: SjVal = get("https://tls.peet.ws/api/all", impersonate=target).json()
+    ja4: str = sj_get(sj_get(j, "tls"), "ja4").s
+    print(target + " ja4=" + ja4)
+    return ja4
+
+
+def main() -> None:
+    use_linux()
+    plain: str = ja4_of("")
+    chrome: str = ja4_of("chrome")
+    firefox: str = ja4_of("firefox")
+    check("fingerprints differ", plain != chrome and chrome != firefox)
+    check("chrome ciphers", chrome.startswith("t13d1517h2_8daaf6152771_"))
+    s: Session = Session(impersonate="chrome")
+    print(s.backend.version())
+    a: Response = s.get("https://httpbin.org/cookies/set/k/v")
+    check("redirect and cookie", a.status_code == 200 and a.redirect_count == 1 and s.cookies.get("k") == "v")
+    p: Response = s.post("https://httpbin.org/post", data={"x": "1"})
+    check("post", p.status_code == 200 and p.text.find("\"x\": \"1\"") >= 0)
+    s.close()
+    code: int = 0
+    try:
+        get("https://self-signed.badssl.com/")
+    except SSLError as error:
+        code = error.code
+    check("self-signed rejected", code == 60)
+    if _failed > 0:
+        raise RequestException("tests failed")
+    print("linux tests passed")
+
+
+main()

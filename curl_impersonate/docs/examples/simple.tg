@@ -1,0 +1,11 @@
+from curl_impersonate import Response, get
+
+
+def main() -> None:
+    r: Response = get("https://tls.browserleaks.com/json", impersonate="chrome")
+    r.raise_for_status()
+    print(r.status_code, r.http_version)
+    print(r.json().keys)
+
+
+main()

@@ -1,0 +1,441 @@
+"""Session and the module-level request functions.
+
+Redirects, cookies, parameters and errors are handled here, one exchange at a time, above
+the Backend boundary.
+"""
+
+import time
+from cookie import Cookie, PublicSuffixList, ok_cookie, parse_set_cookie
+from tigr_json_value import SjVal, sj_dumps
+from url import QueryPair, Url, form_urlencode, parse as url_parse, parse_against, percent_decode
+from ._backend import Backend, BackendFactory, WireRequest, WireResponse
+from ._curl import CurlBackend, http_version_value
+from ._curl_win import WinCurlApi
+from ._errors import ConnectError, ImpersonateError, InvalidURL, ProxyError, RequestException, SSLError, Timeout, TooManyRedirects
+from ._targets import resolve_target
+from ._types import Cookies, Headers, Response
+
+
+_factory: list[BackendFactory] = []
+
+
+def set_backend_factory(factory: BackendFactory) -> None:
+    """Choose the backend of the Sessions created from now on."""
+    global _factory
+    _factory = [factory]
+
+
+def new_backend() -> Backend:
+    if len(_factory) == 0:
+        return CurlBackend(WinCurlApi())
+    return _factory[0].create()
+
+
+def _has_bad(text: str) -> bool:
+    return text.find("\r") >= 0 or text.find("\n") >= 0 or text.find("\0") >= 0
+
+
+def _check_header(name: str, value: str) -> None:
+    if name == "" or name.find(":") >= 0 or name.find(" ") >= 0 or name.find(";") >= 0 or _has_bad(name):
+        raise InvalidURL("invalid header name: " + name)
+    if _has_bad(value):
+        raise InvalidURL("invalid character in the value of header " + name)
+
+
+def _error_for(res: WireResponse, url: str) -> None:
+    code: int = res.error
+    text: str = res.message + " (" + url + ")"
+    if code == -1:
+        raise ImpersonateError(res.message, 43)
+    if code != 0:
+        text = "curl: (" + str(code) + ") " + text
+    if code == 28:
+        raise Timeout(text, code)
+    if code == 5 or code == 97 or res.message.find("CONNECT tunnel") >= 0:
+        raise ProxyError(text, code)
+    if code == 6 or code == 7:
+        raise ConnectError(text, code)
+    if code == 35 or code == 53 or code == 54 or code == 58 or code == 59 or code == 60 or code == 64 or code == 66 or code == 77 or code == 82 or code == 83 or code == 90 or code == 91:
+        raise SSLError(text, code)
+    if code == 1 or code == 3:
+        raise InvalidURL(text, code)
+    raise RequestException(text, code)
+
+
+def _http_url(url: str) -> Url:
+    if _has_bad(url):
+        raise InvalidURL("invalid character in URL")
+    u: Url = url_parse(url, "")
+    if not u.ok or (u.scheme != "http" and u.scheme != "https") or not u.has_host or u.host == "":
+        raise InvalidURL("not an http or https URL: " + url)
+    return u
+
+
+class Session:
+    """Keeps cookies, default options and open connections across requests.
+
+    Attributes you may change between requests: `headers`, `params`, `cookies`,
+    `impersonate`, `auth`, `proxy`, `proxies`, `timeout`, `verify`, `allow_redirects`."""
+    impersonate: str
+    headers: Headers
+    params: dict[str, str]
+    cookies: Cookies
+    auth: tuple[str, str]
+    proxy: str
+    proxies: dict[str, str]
+    proxy_auth: tuple[str, str]
+    timeout: float
+    verify: bool
+    ca_bundle: str
+    allow_redirects: bool
+    max_redirects: int
+    default_headers: bool
+    base_url: str
+    http_version: str
+    backend: Backend
+
+    def __init__(self, impersonate: str = "", headers: dict[str, str] = {}, params: dict[str, str] = {}, cookies: dict[str, str] = {}, auth: tuple[str, str] = ("", ""), proxy: str = "", proxies: dict[str, str] = {}, proxy_auth: tuple[str, str] = ("", ""), timeout: float = 30.0, verify: bool = True, ca_bundle: str = "", allow_redirects: bool = True, max_redirects: int = 30, default_headers: bool = True, base_url: str = "", http_version: str = "", psl: PublicSuffixList = None, backend: Backend = None) -> None:
+        self.impersonate = impersonate
+        self.headers = Headers()
+        for name in headers.keys():
+            self.headers.set(name, headers[name])
+        self.params = {}
+        for key in params.keys():
+            self.params[key] = params[key]
+        rules: PublicSuffixList = psl
+        if rules is None:
+            rules = PublicSuffixList()
+        self.cookies = Cookies(rules)
+        for cname in cookies.keys():
+            self.cookies.set(cname, cookies[cname])
+        self.auth = auth
+        self.proxy = proxy
+        self.proxies = {}
+        for pk in proxies.keys():
+            self.proxies[pk] = proxies[pk]
+        self.proxy_auth = proxy_auth
+        self.timeout = timeout
+        self.verify = verify
+        self.ca_bundle = ca_bundle
+        self.allow_redirects = allow_redirects
+        self.max_redirects = max_redirects
+        self.default_headers = default_headers
+        self.base_url = base_url
+        self.http_version = http_version
+        if backend is None:
+            self.backend = new_backend()
+        else:
+            self.backend = backend
+
+    def close(self) -> None:
+        """Close the connections of this session."""
+        self.backend.close()
+
+    def _first_url(self, url: str, params: dict[str, str]) -> Url:
+        text: str = url
+        if self.base_url != "" and url.find("://") < 0:
+            joined: Url = parse_against(url, _http_url(self.base_url))
+            if not joined.ok:
+                raise InvalidURL("not a URL reference: " + url)
+            text = joined.href()
+        u: Url = _http_url(text)
+        pairs: list[QueryPair] = []
+        for key in self.params.keys():
+            if key not in params:
+                pairs.append(QueryPair(key, self.params[key]))
+        for key2 in params.keys():
+            pairs.append(QueryPair(key2, params[key2]))
+        if len(pairs) > 0:
+            extra: str = form_urlencode(pairs)
+            if u.has_query and u.query != "":
+                u.query = u.query + "&" + extra
+            else:
+                u.query = extra
+            u.has_query = True
+        u.has_fragment = False
+        u.fragment = ""
+        return u
+
+    def request(self, method: str, url: str, params: dict[str, str] = {}, data: dict[str, str] = {}, body: str = "", content: list[u8] = [], json: SjVal = None, headers: dict[str, str] = {}, remove_headers: list[str] = [], cookies: dict[str, str] = {}, auth: tuple[str, str] = ("", ""), proxy: str = "", proxies: dict[str, str] = {}, proxy_auth: tuple[str, str] = ("", ""), timeout: float = -1.0, verify: bool = True, allow_redirects: bool = True, max_redirects: int = -1, impersonate: str = "", default_headers: bool = True, http_version: str = "", referer: str = "") -> Response:
+        """Send a request and follow redirects.
+
+        At most one of `data` (form fields), `body` (text), `content` (bytes) and `json` may
+        be given. `impersonate`, `timeout`, `auth`, `proxy` and `http_version` left at their
+        defaults take the session's value; `impersonate="none"` turns it off.
+        `verify`, `allow_redirects` and `default_headers` are on only if both the session
+        and the request leave them on."""
+        verb: str = method.upper()
+        if verb == "" or verb.find(" ") >= 0 or _has_bad(verb):
+            raise InvalidURL("invalid method: " + method)
+
+        first: Url = self._first_url(url, params)
+
+        user: str = auth[0]
+        password: str = auth[1]
+        if user == "" and password == "":
+            user = self.auth[0]
+            password = self.auth[1]
+        if first.has_credentials():
+            if user == "" and password == "":
+                user = percent_decode(first.username)
+                password = percent_decode(first.password)
+            first.username = ""
+            first.password = ""
+
+        # Body.
+        given: int = 0
+        payload: list[u8] = []
+        content_type: str = ""
+        if len(data) > 0:
+            given += 1
+            fields: list[QueryPair] = []
+            for fk in data.keys():
+                fields.append(QueryPair(fk, data[fk]))
+            payload = _utf8(form_urlencode(fields))
+            content_type = "application/x-www-form-urlencoded"
+        if body != "":
+            given += 1
+            payload = _utf8(body)
+        if len(content) > 0:
+            given += 1
+            for byte in content:
+                payload.append(byte)
+        if json is not None:
+            given += 1
+            payload = _utf8(sj_dumps(json))
+            content_type = "application/json"
+        if given > 1:
+            raise RequestException("give only one of data, body, content and json")
+        has_body: bool = given == 1 or verb == "POST" or verb == "PUT" or verb == "PATCH"
+
+        merged: Headers = self.headers.copy()
+        for hname in headers.keys():
+            merged.set(hname, headers[hname])
+        if referer != "":
+            merged.set("Referer", referer)
+        if content_type != "" and "content-type" not in merged:
+            merged.add("Content-Type", content_type)
+        for i in range(len(merged.names)):
+            _check_header(merged.names[i], merged.values[i])
+        for gone in remove_headers:
+            _check_header(gone, "")
+            merged.remove(gone)
+
+        own: dict[str, str] = {}
+        for cname in cookies.keys():
+            own[cname] = cookies[cname]
+        for on in own.keys():
+            if _has_bad(on) or _has_bad(own[on]) or on.find(";") >= 0 or own[on].find(";") >= 0:
+                raise InvalidURL("invalid cookie " + on)
+
+        target: str = impersonate
+        if target == "":
+            target = self.impersonate
+        target = resolve_target(target)
+        wanted_http: str = http_version
+        if wanted_http == "":
+            wanted_http = self.http_version
+        if http_version_value(wanted_http) < 0:
+            raise RequestException("unknown http_version: " + wanted_http)
+
+        seconds: float = timeout
+        if seconds < 0.0:
+            seconds = self.timeout
+        limit: int = max_redirects
+        if limit < 0:
+            limit = self.max_redirects
+        follow: bool = allow_redirects and self.allow_redirects
+
+        history: list[Response] = []
+        set_by_us: dict[str, str] = {}
+        current: Url = first
+        hops: int = 0
+        dropped_body: bool = False
+        started: float = time.monotonic()
+
+        while True:
+            here: str = current.href()
+            same_host: bool = current.host == first.host
+            same_origin: bool = same_host and current.scheme == first.scheme and current.port == first.port
+
+            wire: WireRequest = WireRequest()
+            wire.method = verb
+            wire.url = here
+            user_cookie: bool = False
+            for j in range(len(merged.names)):
+                low: str = merged.names[j].lower()
+                if not same_origin and (low == "authorization" or low == "cookie" or low == "host"):
+                    continue
+                if dropped_body and (low == "content-length" or low == "content-type"):
+                    continue
+                if low == "cookie":
+                    user_cookie = True
+                wire.header_names.append(merged.names[j])
+                wire.header_values.append(merged.values[j])
+            for gone2 in remove_headers:
+                wire.remove_headers.append(gone2)
+            if not user_cookie:
+                wire.cookie = self.cookies.header_for(here, own, same_host)
+            if has_body:
+                for b in payload:
+                    wire.body.append(b)
+                wire.has_body = True
+            if same_origin:
+                wire.username = user
+                wire.password = password
+
+            wire.proxy = self._proxy_for(current.scheme, proxy, proxies)
+            wire.proxy_username = proxy_auth[0]
+            wire.proxy_password = proxy_auth[1]
+            if wire.proxy_username == "":
+                wire.proxy_username = self.proxy_auth[0]
+                wire.proxy_password = self.proxy_auth[1]
+            wire.impersonate = target
+            wire.default_headers = default_headers and self.default_headers
+            wire.verify = verify and self.verify
+            wire.ca_bundle = self.ca_bundle
+            wire.http_version = wanted_http
+            wire.timeout_ms = 0
+            if seconds > 0.0:
+                left: float = seconds - (time.monotonic() - started)
+                wire.timeout_ms = int(left * 1000.0)
+                if wire.timeout_ms < 1:
+                    raise Timeout("curl: (28) timed out while following redirects (" + here + ")", 28)
+
+            res: WireResponse = self.backend.perform(wire)
+            if res.error != 0:
+                _error_for(res, here)
+
+            response: Response = Response()
+            response.status_code = res.status
+            response.reason = res.reason
+            response.url = here
+            response.method = verb
+            response.http_version = res.http_version
+            response.primary_ip = res.primary_ip
+            response.content = res.body
+            location: str = ""
+            set_cookie: list[str] = []
+            for k in range(len(res.header_names)):
+                response.headers.add(res.header_names[k], res.header_values[k])
+                rlow: str = res.header_names[k].lower()
+                if rlow == "set-cookie":
+                    set_cookie.append(res.header_values[k])
+                elif rlow == "location" and location == "":
+                    location = res.header_values[k]
+            response.detect_encoding()
+            self.cookies.receive(here, set_cookie)
+            for line in set_cookie:
+                c: Cookie = parse_set_cookie(line)
+                if ok_cookie(c):
+                    set_by_us[c.name] = c.value
+                    if same_host and c.name in own:
+                        del own[c.name]
+
+            status: int = res.status
+            redirect: bool = status == 301 or status == 302 or status == 303 or status == 307 or status == 308
+            if not follow or not redirect or location == "":
+                for sn in set_by_us.keys():
+                    response.cookies[sn] = set_by_us[sn]
+                response.elapsed = time.monotonic() - started
+                response.redirect_count = hops
+                response.history = history
+                return response
+
+            history.append(response)
+            hops += 1
+            if hops > limit:
+                raise TooManyRedirects("more than " + str(limit) + " redirects (" + here + ")", 47)
+            following: Url = parse_against(location, current)
+            if not following.ok or (following.scheme != "http" and following.scheme != "https"):
+                raise InvalidURL("redirect to an unsupported URL: " + location)
+            following.has_fragment = False
+            following.fragment = ""
+            # As libcurl and browsers: 303 turns everything but HEAD into GET, 301/302 turn
+            # POST into GET, 307/308 repeat the request.
+            if (status == 303 and verb != "HEAD") or ((status == 301 or status == 302) and verb == "POST"):
+                verb = "GET"
+                has_body = False
+                dropped_body = True
+            current = following
+
+    def _proxy_for(self, scheme: str, proxy: str, proxies: dict[str, str]) -> str:
+        """Request settings win over session settings; `proxies` is keyed by URL scheme."""
+        if proxy != "":
+            return proxy
+        if scheme in proxies:
+            return proxies[scheme]
+        if "all" in proxies:
+            return proxies["all"]
+        if self.proxy != "":
+            return self.proxy
+        if scheme in self.proxies:
+            return self.proxies[scheme]
+        if "all" in self.proxies:
+            return self.proxies["all"]
+        return ""
+
+    def get(self, url: str, params: dict[str, str] = {}, headers: dict[str, str] = {}, cookies: dict[str, str] = {}, auth: tuple[str, str] = ("", ""), proxy: str = "", proxies: dict[str, str] = {}, timeout: float = -1.0, verify: bool = True, allow_redirects: bool = True, impersonate: str = "") -> Response:
+        return self.request("GET", url, params=params, headers=headers, cookies=cookies, auth=auth, proxy=proxy, proxies=proxies, timeout=timeout, verify=verify, allow_redirects=allow_redirects, impersonate=impersonate)
+
+    def head(self, url: str, params: dict[str, str] = {}, headers: dict[str, str] = {}, cookies: dict[str, str] = {}, auth: tuple[str, str] = ("", ""), proxy: str = "", proxies: dict[str, str] = {}, timeout: float = -1.0, verify: bool = True, allow_redirects: bool = True, impersonate: str = "") -> Response:
+        return self.request("HEAD", url, params=params, headers=headers, cookies=cookies, auth=auth, proxy=proxy, proxies=proxies, timeout=timeout, verify=verify, allow_redirects=allow_redirects, impersonate=impersonate)
+
+    def options(self, url: str, params: dict[str, str] = {}, headers: dict[str, str] = {}, cookies: dict[str, str] = {}, auth: tuple[str, str] = ("", ""), proxy: str = "", proxies: dict[str, str] = {}, timeout: float = -1.0, verify: bool = True, allow_redirects: bool = True, impersonate: str = "") -> Response:
+        return self.request("OPTIONS", url, params=params, headers=headers, cookies=cookies, auth=auth, proxy=proxy, proxies=proxies, timeout=timeout, verify=verify, allow_redirects=allow_redirects, impersonate=impersonate)
+
+    def delete(self, url: str, params: dict[str, str] = {}, headers: dict[str, str] = {}, cookies: dict[str, str] = {}, auth: tuple[str, str] = ("", ""), proxy: str = "", proxies: dict[str, str] = {}, timeout: float = -1.0, verify: bool = True, allow_redirects: bool = True, impersonate: str = "") -> Response:
+        return self.request("DELETE", url, params=params, headers=headers, cookies=cookies, auth=auth, proxy=proxy, proxies=proxies, timeout=timeout, verify=verify, allow_redirects=allow_redirects, impersonate=impersonate)
+
+    def post(self, url: str, params: dict[str, str] = {}, data: dict[str, str] = {}, body: str = "", content: list[u8] = [], json: SjVal = None, headers: dict[str, str] = {}, cookies: dict[str, str] = {}, auth: tuple[str, str] = ("", ""), proxy: str = "", proxies: dict[str, str] = {}, timeout: float = -1.0, verify: bool = True, allow_redirects: bool = True, impersonate: str = "") -> Response:
+        return self.request("POST", url, params=params, data=data, body=body, content=content, json=json, headers=headers, cookies=cookies, auth=auth, proxy=proxy, proxies=proxies, timeout=timeout, verify=verify, allow_redirects=allow_redirects, impersonate=impersonate)
+
+    def put(self, url: str, params: dict[str, str] = {}, data: dict[str, str] = {}, body: str = "", content: list[u8] = [], json: SjVal = None, headers: dict[str, str] = {}, cookies: dict[str, str] = {}, auth: tuple[str, str] = ("", ""), proxy: str = "", proxies: dict[str, str] = {}, timeout: float = -1.0, verify: bool = True, allow_redirects: bool = True, impersonate: str = "") -> Response:
+        return self.request("PUT", url, params=params, data=data, body=body, content=content, json=json, headers=headers, cookies=cookies, auth=auth, proxy=proxy, proxies=proxies, timeout=timeout, verify=verify, allow_redirects=allow_redirects, impersonate=impersonate)
+
+    def patch(self, url: str, params: dict[str, str] = {}, data: dict[str, str] = {}, body: str = "", content: list[u8] = [], json: SjVal = None, headers: dict[str, str] = {}, cookies: dict[str, str] = {}, auth: tuple[str, str] = ("", ""), proxy: str = "", proxies: dict[str, str] = {}, timeout: float = -1.0, verify: bool = True, allow_redirects: bool = True, impersonate: str = "") -> Response:
+        return self.request("PATCH", url, params=params, data=data, body=body, content=content, json=json, headers=headers, cookies=cookies, auth=auth, proxy=proxy, proxies=proxies, timeout=timeout, verify=verify, allow_redirects=allow_redirects, impersonate=impersonate)
+
+
+def _utf8(text: str) -> list[u8]:
+    """UTF-8 bytes of text."""
+    raw: list[u8] = text.encode_utf8z()
+    raw.pop()
+    return raw
+
+
+def request(method: str, url: str, params: dict[str, str] = {}, data: dict[str, str] = {}, body: str = "", content: list[u8] = [], json: SjVal = None, headers: dict[str, str] = {}, remove_headers: list[str] = [], cookies: dict[str, str] = {}, auth: tuple[str, str] = ("", ""), proxy: str = "", proxies: dict[str, str] = {}, proxy_auth: tuple[str, str] = ("", ""), timeout: float = 30.0, verify: bool = True, ca_bundle: str = "", allow_redirects: bool = True, max_redirects: int = 30, impersonate: str = "", default_headers: bool = True, http_version: str = "", referer: str = "") -> Response:
+    """One request on a session of its own."""
+    s: Session = Session(ca_bundle=ca_bundle)
+    try:
+        return s.request(method, url, params=params, data=data, body=body, content=content, json=json, headers=headers, remove_headers=remove_headers, cookies=cookies, auth=auth, proxy=proxy, proxies=proxies, proxy_auth=proxy_auth, timeout=timeout, verify=verify, allow_redirects=allow_redirects, max_redirects=max_redirects, impersonate=impersonate, default_headers=default_headers, http_version=http_version, referer=referer)
+    finally:
+        s.close()
+
+
+def get(url: str, params: dict[str, str] = {}, headers: dict[str, str] = {}, cookies: dict[str, str] = {}, auth: tuple[str, str] = ("", ""), proxy: str = "", proxies: dict[str, str] = {}, timeout: float = 30.0, verify: bool = True, allow_redirects: bool = True, impersonate: str = "") -> Response:
+    return request("GET", url, params=params, headers=headers, cookies=cookies, auth=auth, proxy=proxy, proxies=proxies, timeout=timeout, verify=verify, allow_redirects=allow_redirects, impersonate=impersonate)
+
+
+def head(url: str, params: dict[str, str] = {}, headers: dict[str, str] = {}, cookies: dict[str, str] = {}, auth: tuple[str, str] = ("", ""), proxy: str = "", proxies: dict[str, str] = {}, timeout: float = 30.0, verify: bool = True, allow_redirects: bool = True, impersonate: str = "") -> Response:
+    return request("HEAD", url, params=params, headers=headers, cookies=cookies, auth=auth, proxy=proxy, proxies=proxies, timeout=timeout, verify=verify, allow_redirects=allow_redirects, impersonate=impersonate)
+
+
+def options(url: str, params: dict[str, str] = {}, headers: dict[str, str] = {}, cookies: dict[str, str] = {}, auth: tuple[str, str] = ("", ""), proxy: str = "", proxies: dict[str, str] = {}, timeout: float = 30.0, verify: bool = True, allow_redirects: bool = True, impersonate: str = "") -> Response:
+    return request("OPTIONS", url, params=params, headers=headers, cookies=cookies, auth=auth, proxy=proxy, proxies=proxies, timeout=timeout, verify=verify, allow_redirects=allow_redirects, impersonate=impersonate)
+
+
+def delete(url: str, params: dict[str, str] = {}, headers: dict[str, str] = {}, cookies: dict[str, str] = {}, auth: tuple[str, str] = ("", ""), proxy: str = "", proxies: dict[str, str] = {}, timeout: float = 30.0, verify: bool = True, allow_redirects: bool = True, impersonate: str = "") -> Response:
+    return request("DELETE", url, params=params, headers=headers, cookies=cookies, auth=auth, proxy=proxy, proxies=proxies, timeout=timeout, verify=verify, allow_redirects=allow_redirects, impersonate=impersonate)
+
+
+def post(url: str, params: dict[str, str] = {}, data: dict[str, str] = {}, body: str = "", content: list[u8] = [], json: SjVal = None, headers: dict[str, str] = {}, cookies: dict[str, str] = {}, auth: tuple[str, str] = ("", ""), proxy: str = "", proxies: dict[str, str] = {}, timeout: float = 30.0, verify: bool = True, allow_redirects: bool = True, impersonate: str = "") -> Response:
+    return request("POST", url, params=params, data=data, body=body, content=content, json=json, headers=headers, cookies=cookies, auth=auth, proxy=proxy, proxies=proxies, timeout=timeout, verify=verify, allow_redirects=allow_redirects, impersonate=impersonate)
+
+
+def put(url: str, params: dict[str, str] = {}, data: dict[str, str] = {}, body: str = "", content: list[u8] = [], json: SjVal = None, headers: dict[str, str] = {}, cookies: dict[str, str] = {}, auth: tuple[str, str] = ("", ""), proxy: str = "", proxies: dict[str, str] = {}, timeout: float = 30.0, verify: bool = True, allow_redirects: bool = True, impersonate: str = "") -> Response:
+    return request("PUT", url, params=params, data=data, body=body, content=content, json=json, headers=headers, cookies=cookies, auth=auth, proxy=proxy, proxies=proxies, timeout=timeout, verify=verify, allow_redirects=allow_redirects, impersonate=impersonate)
+
+
+def patch(url: str, params: dict[str, str] = {}, data: dict[str, str] = {}, body: str = "", content: list[u8] = [], json: SjVal = None, headers: dict[str, str] = {}, cookies: dict[str, str] = {}, auth: tuple[str, str] = ("", ""), proxy: str = "", proxies: dict[str, str] = {}, timeout: float = 30.0, verify: bool = True, allow_redirects: bool = True, impersonate: str = "") -> Response:
+    return request("PATCH", url, params=params, data=data, body=body, content=content, json=json, headers=headers, cookies=cookies, auth=auth, proxy=proxy, proxies=proxies, timeout=timeout, verify=verify, allow_redirects=allow_redirects, impersonate=impersonate)

@@ -1,0 +1,249 @@
+"""Windows x64 binding of libcurl-impersonate.
+
+The DLL is loaded at run time, so a missing DLL is a catchable BackendError instead of a
+program that does not start. The current directory and PATH are never searched.
+
+curl_easy_setopt and curl_easy_getinfo are variadic. On Windows x64 an integer or pointer
+variadic argument travels exactly like a fixed one, and libcurl has no floating-point
+options, so a fixed signature is correct.
+"""
+
+import mem
+from proc_windows import proc_getenv
+from ._curl import CurlApi
+from ._errors import BackendError
+
+_DLL_NAME: str = "libcurl-impersonate.dll"
+_ENV_NAME: str = "CURL_IMPERSONATE_DLL"
+_LOAD_DLL_LOAD_DIR: int = 256       # LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+_LOAD_DEFAULT_DIRS: int = 4096      # LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+
+_OPT_WRITEFUNCTION: int = 20011
+_OPT_HEADERFUNCTION: int = 20079
+_OPT_SSL_OPTIONS: int = 216
+_SSLOPT_NATIVE_CA: int = 16
+
+
+@extern("C", dll="kernel32.dll")
+def LoadLibraryExW(name: list[u16], file: int, flags: u32) -> int:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetProcAddress(module: int, name: list[u8]) -> int:
+    pass
+
+
+@extern("C", indirect=True)
+def _call0(code: int) -> int:
+    pass
+
+
+@extern("C", indirect=True)
+def _call_void(code: int, a: int) -> None:
+    pass
+
+
+@extern("C", indirect=True)
+def _call_int(code: int, a: int) -> i32:
+    pass
+
+
+@extern("C", indirect=True)
+def _call_global_init(code: int, flags: int) -> i32:
+    pass
+
+
+@extern("C", indirect=True)
+def _call_setopt(code: int, h: int, option: i32, value: int) -> i32:
+    pass
+
+
+@extern("C", indirect=True)
+def _call_impersonate(code: int, h: int, target: int, default_headers: i32) -> i32:
+    pass
+
+
+@extern("C", indirect=True)
+def _call_append(code: int, head: int, line: int) -> int:
+    pass
+
+
+@extern("C", indirect=True)
+def _call_strerror(code: int, value: i32) -> int:
+    pass
+
+
+# A transfer runs on the calling thread, one at a time, so the sinks are plain globals.
+_body: list[u8] = []
+_headers: list[u8] = []
+_explicit_path: str = ""
+_module: int = 0
+_loaded_path: str = ""
+
+
+@callback("C")
+def _on_body(data: int, size: int, count: int, user: int) -> int:
+    total: int = size * count
+    for i in range(total):
+        _body.append(u8(mem.read_u8(data + i)))
+    return total
+
+
+@callback("C")
+def _on_header(data: int, size: int, count: int, user: int) -> int:
+    total: int = size * count
+    for i in range(total):
+        _headers.append(u8(mem.read_u8(data + i)))
+    return total
+
+
+def set_library_path(path: str) -> None:
+    """Use this DLL (an absolute path). Call before the first request."""
+    global _explicit_path
+    _explicit_path = path
+
+
+def library_path() -> str:
+    """The path or name the DLL was loaded from, "" before it was loaded."""
+    return _loaded_path
+
+
+def _load_from(path: str) -> int:
+    wide: list[u16] = path.encode_utf16z()
+    flags: int = _LOAD_DEFAULT_DIRS
+    if path.find("\\") >= 0 or path.find("/") >= 0:
+        flags = _LOAD_DEFAULT_DIRS + _LOAD_DLL_LOAD_DIR
+    return LoadLibraryExW(wide, 0, u32(flags))
+
+
+def _load_module() -> None:
+    global _module
+    global _loaded_path
+    if _module != 0:
+        return
+    path: str = _explicit_path
+    if path == "":
+        path = proc_getenv(_ENV_NAME)
+    if path == "":
+        path = _DLL_NAME   # the directory of the executable (and System32)
+    else:
+        path = path.replace("/", "\\")
+        if not (path.startswith("\\\\") or (len(path) > 2 and path[1] == ":" and path[2] == "\\")):
+            raise BackendError("the path of " + _DLL_NAME + " must be absolute: " + path)
+    handle: int = _load_from(path)
+    if handle == 0:
+        raise BackendError("cannot load " + path + ": put " + _DLL_NAME + " next to the program, or set " + _ENV_NAME + " (or call set_library_path) to its absolute path")
+    # Present only in curl-impersonate, so a plain libcurl (or any other DLL) is refused.
+    symbol: list[u8] = "curl_easy_impersonate".encode_utf8z()
+    if GetProcAddress(handle, symbol) == 0:
+        raise BackendError(path + " is not a libcurl-impersonate DLL: it does not export curl_easy_impersonate")
+    _module = handle
+    _loaded_path = path
+
+
+def _symbol(name: str) -> int:
+    raw: list[u8] = name.encode_utf8z()
+    address: int = GetProcAddress(_module, raw)
+    if address == 0:
+        raise BackendError(_loaded_path + " does not export " + name)
+    return address
+
+
+class WinCurlApi(CurlApi):
+    f_init: int
+    f_reset: int
+    f_cleanup: int
+    f_setopt: int
+    f_impersonate: int
+    f_append: int
+    f_free_all: int
+    f_perform: int
+    f_getinfo: int
+    f_strerror: int
+    f_version: int
+
+    def __init__(self) -> None:
+        self.f_init = 0
+        self.f_reset = 0
+        self.f_cleanup = 0
+        self.f_setopt = 0
+        self.f_impersonate = 0
+        self.f_append = 0
+        self.f_free_all = 0
+        self.f_perform = 0
+        self.f_getinfo = 0
+        self.f_strerror = 0
+        self.f_version = 0
+
+    def load(self) -> None:
+        _load_module()
+        self.f_impersonate = _symbol("curl_easy_impersonate")
+        global_init: int = _symbol("curl_global_init")
+        _call_global_init(global_init, 3)
+        self.f_init = _symbol("curl_easy_init")
+        self.f_reset = _symbol("curl_easy_reset")
+        self.f_cleanup = _symbol("curl_easy_cleanup")
+        self.f_setopt = _symbol("curl_easy_setopt")
+        self.f_append = _symbol("curl_slist_append")
+        self.f_free_all = _symbol("curl_slist_free_all")
+        self.f_perform = _symbol("curl_easy_perform")
+        self.f_getinfo = _symbol("curl_easy_getinfo")
+        self.f_strerror = _symbol("curl_easy_strerror")
+        self.f_version = _symbol("curl_version")
+
+    def easy_init(self) -> int:
+        return _call0(self.f_init)
+
+    def easy_reset(self, h: int) -> None:
+        _call_void(self.f_reset, h)
+
+    def easy_cleanup(self, h: int) -> None:
+        _call_void(self.f_cleanup, h)
+
+    def setopt(self, h: int, option: int, value: int) -> int:
+        return int(_call_setopt(self.f_setopt, h, i32(option), value))
+
+    def impersonate(self, h: int, target: int, default_headers: int) -> int:
+        return int(_call_impersonate(self.f_impersonate, h, target, i32(default_headers)))
+
+    def slist_append(self, head: int, line: int) -> int:
+        return _call_append(self.f_append, head, line)
+
+    def slist_free(self, head: int) -> None:
+        _call_void(self.f_free_all, head)
+
+    def perform(self, h: int) -> int:
+        return int(_call_int(self.f_perform, h))
+
+    def getinfo(self, h: int, info: int, out: int) -> int:
+        return int(_call_setopt(self.f_getinfo, h, i32(info), out))
+
+    def strerror(self, code: int) -> int:
+        return _call_strerror(self.f_strerror, i32(code))
+
+    def version(self) -> int:
+        return _call0(self.f_version)
+
+    def system_trust(self, h: int) -> None:
+        self.setopt(h, _OPT_SSL_OPTIONS, _SSLOPT_NATIVE_CA)
+
+    def attach_sinks(self, h: int) -> None:
+        global _body
+        global _headers
+        _body = []
+        _headers = []
+        self.setopt(h, _OPT_WRITEFUNCTION, callback_address(_on_body))
+        self.setopt(h, _OPT_HEADERFUNCTION, callback_address(_on_header))
+
+    def take_headers(self) -> list[u8]:
+        global _headers
+        out: list[u8] = _headers
+        _headers = []
+        return out
+
+    def take_body(self) -> list[u8]:
+        global _body
+        out: list[u8] = _body
+        _body = []
+        return out

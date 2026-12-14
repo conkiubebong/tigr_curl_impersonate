@@ -1,0 +1,291 @@
+# Offline tests against tests/test_server.ps1 on 127.0.0.1. Run with tests/run_tests.ps1.
+
+from curl_impersonate import Session, Response, Headers, get, post, request
+from curl_impersonate import RequestException, Timeout, ConnectError, InvalidURL, TooManyRedirects, ImpersonateError, HTTPError, resolve_target
+from tigr_json_value import SjVal, sj_map, sj_set, sj_str, sj_get
+
+BASE: str = "http://127.0.0.1:18765"
+
+_passed: int = 0
+_failed: int = 0
+
+
+def check(name: str, condition: bool) -> None:
+    global _passed
+    global _failed
+    if condition:
+        _passed += 1
+    else:
+        _failed += 1
+        print("FAIL " + name)
+
+
+def has_line(echo: str, line: str) -> bool:
+    low: str = line.lower()
+    for part in echo.split("\r\n"):
+        if part.lower() == low:
+            return True
+    return False
+
+
+def has_header(echo: str, name: str) -> bool:
+    low: str = name.lower() + ":"
+    for part in echo.split("\r\n"):
+        if part.lower().startswith(low):
+            return True
+    return False
+
+
+def body_of(echo: str) -> str:
+    at: int = echo.find("\r\n\r\n")
+    if at < 0:
+        return ""
+    return echo[at + 4:]
+
+
+def test_basic() -> None:
+    r: Response = get(BASE + "/echo", params={"q": "a b&c", "n": "1"}, headers={"X-Test": "yes", "X-Empty": ""})
+    check("status", r.status_code == 200 and r.ok and r.reason == "OK")
+    check("http version", r.http_version == "1.1")
+    check("query", r.text.startswith("GET /echo?q=a+b%26c&n=1 HTTP/1.1"))
+    check("header sent", has_line(r.text, "X-Test: yes"))
+    check("empty header sent", has_line(r.text, "X-Empty:"))
+    check("url", r.url == BASE + "/echo?q=a+b%26c&n=1")
+    check("primary ip", r.primary_ip == "127.0.0.1")
+    plain: Response = get(BASE + "/echo")
+    check("no user agent without impersonate", not has_header(plain.text, "User-Agent"))
+
+
+def test_default_browser_headers() -> None:
+    r: Response = get(BASE + "/echo", impersonate="chrome")
+    check("chrome user agent", r.text.find("Chrome/154.0.0.0") > 0)
+    check("chrome client hints", has_header(r.text, "sec-ch-ua"))
+    check("chrome accept-encoding", has_line(r.text, "Accept-Encoding: gzip, deflate, br, zstd"))
+    own: Response = get(BASE + "/echo", impersonate="chrome", headers={"User-Agent": "mine/1"})
+    check("user header overrides", has_line(own.text, "User-Agent: mine/1") and own.text.find("Chrome/154.0.0.0 Safari") < 0)
+    none: Response = request("GET", BASE + "/echo", impersonate="chrome", default_headers=False)
+    check("default_headers off", not has_header(none.text, "sec-ch-ua") and not has_header(none.text, "User-Agent"))
+    gone: Response = request("GET", BASE + "/echo", impersonate="chrome", remove_headers=["sec-ch-ua"])
+    check("remove_headers", not has_header(gone.text, "sec-ch-ua") and has_header(gone.text, "User-Agent"))
+    fox: Response = get(BASE + "/echo", impersonate="firefox")
+    check("firefox user agent", fox.text.find("Firefox/160.0") > 0)
+    check("aliases", resolve_target("Chrome") == "chrome154" and resolve_target("safari_ios") == "safari270_ios" and resolve_target("none") == "")
+    bad: bool = False
+    try:
+        get(BASE + "/echo", impersonate="netscape4")
+    except ImpersonateError:
+        bad = True
+    check("unknown target", bad)
+
+
+def test_bodies() -> None:
+    r: Response = post(BASE + "/echo", data={"a": "1", "b": "x y"})
+    check("form method", r.text.startswith("POST /echo "))
+    check("form type", has_line(r.text, "Content-Type: application/x-www-form-urlencoded"))
+    check("form body", body_of(r.text) == "a=1&b=x+y")
+    check("no expect", not has_header(r.text, "Expect"))
+
+    value: SjVal = sj_map()
+    sj_set(value, "k", sj_str("vé"))
+    j: Response = post(BASE + "/echo", json=value)
+    check("json type", has_line(j.text, "Content-Type: application/json"))
+    check("json body", body_of(j.text).find("\"k\"") >= 0)
+    check("json utf-8 length", has_line(j.text, "Content-Length: 11"))
+
+    raw: list[u8] = [u8(0), u8(1), u8(255)]
+    b: Response = request("PUT", BASE + "/echo", content=raw, headers={"Content-Type": "application/octet-stream"})
+    n: int = len(b.content)
+    check("binary put", b.text.startswith("PUT /echo ") and int(b.content[n - 3]) == 0 and int(b.content[n - 2]) == 1 and int(b.content[n - 1]) == 255)
+
+    t: Response = request("PATCH", BASE + "/echo", body="hello")
+    check("text body", t.text.startswith("PATCH /echo ") and body_of(t.text) == "hello")
+    e: Response = post(BASE + "/echo")
+    check("empty post", e.text.startswith("POST ") and has_line(e.text, "Content-Length: 0"))
+    d: Response = request("DELETE", BASE + "/echo")
+    check("delete", d.text.startswith("DELETE /echo "))
+    o: Response = request("OPTIONS", BASE + "/echo")
+    check("options", o.text.startswith("OPTIONS /echo "))
+    h: Response = request("HEAD", BASE + "/echo")
+    check("head", h.status_code == 200 and len(h.content) == 0)
+    two: bool = False
+    try:
+        post(BASE + "/echo", data={"a": "1"}, body="x")
+    except RequestException:
+        two = True
+    check("two bodies refused", two)
+
+
+def test_responses() -> None:
+    r: Response = get(BASE + "/setcookie")
+    multi: list[str] = r.headers.get_list("x-multi")
+    check("repeated header", len(multi) == 2 and multi[0] == "one" and multi[1] == "two")
+    check("joined header", r.headers.get("X-Multi") == "one, two" and r.headers["x-multi"] == "one, two")
+    check("set-cookie list", len(r.headers.get_list("set-cookie")) == 3)
+    check("response cookies", r.cookies["a"] == "1" and r.cookies["b"] == "2" and r.cookies["scoped"] == "3")
+    check("contains", "X-MULTI" in r.headers and "nope" not in r.headers)
+
+    z: Response = get(BASE + "/gzip")
+    check("gzip", z.text.startswith("compressed payload ") and len(z.content) == 950)
+    l: Response = get(BASE + "/latin1")
+    check("latin-1", l.encoding == "iso-8859-1" and l.text == "café")
+    bin: Response = get(BASE + "/binary")
+    check("binary", len(bin.content) == 256 and int(bin.content[0]) == 0 and int(bin.content[255]) == 255)
+    big: Response = get(BASE + "/big")
+    check("2 MiB body", len(big.content) == 2097152)
+    j: SjVal = get(BASE + "/json").json()
+    check("json()", sj_get(j, "name").s == "tigr" and len(sj_get(j, "list").items) == 3)
+
+    missing: Response = get(BASE + "/status/404")
+    check("404 is a response", missing.status_code == 404 and not missing.ok and missing.reason == "Test Reason")
+    code: int = 0
+    try:
+        missing.raise_for_status()
+    except HTTPError as error:
+        code = error.status_code
+    check("raise_for_status", code == 404)
+    fine: bool = True
+    try:
+        get(BASE + "/echo").raise_for_status()
+    except HTTPError:
+        fine = False
+    check("raise_for_status ok", fine)
+
+
+def test_redirects() -> None:
+    r: Response = post(BASE + "/redirect/302?to=/echo", data={"a": "1"})
+    check("302 post to get", r.text.startswith("GET /echo ") and not has_header(r.text, "Content-Type") and r.method == "GET")
+    check("history", r.redirect_count == 1 and len(r.history) == 1 and r.history[0].status_code == 302)
+    check("final url", r.url == BASE + "/echo")
+    k: Response = post(BASE + "/redirect/307?to=/echo", data={"a": "1"})
+    check("307 repeats", k.text.startswith("POST /echo ") and body_of(k.text) == "a=1")
+    p: Response = request("PUT", BASE + "/redirect/301?to=/echo", body="z")
+    check("301 keeps put", p.text.startswith("PUT /echo ") and body_of(p.text) == "z")
+    s: Response = request("PUT", BASE + "/redirect/303?to=/echo", body="z")
+    check("303 to get", s.text.startswith("GET /echo "))
+    off: Response = get(BASE + "/redirect/302?to=/echo", allow_redirects=False)
+    check("not followed", off.status_code == 302 and off.headers.get("location") == "/echo")
+    looped: bool = False
+    try:
+        request("GET", BASE + "/loop", max_redirects=3)
+    except TooManyRedirects:
+        looped = True
+    check("too many redirects", looped)
+    ftp: bool = False
+    try:
+        get(BASE + "/redirect/302?to=ftp://example.invalid/")
+    except InvalidURL:
+        ftp = True
+    check("redirect to ftp refused", ftp)
+
+    # 127.0.0.1 and localhost are different hosts: credentials must not follow.
+    other: str = "http://localhost:18765/echo"
+    x: Response = get(BASE + "/redirect/302?to=" + other, auth=("u", "p"), headers={"Cookie": "raw=1"}, cookies={"own": "1"})
+    check("auth not forwarded", not has_header(x.text, "Authorization"))
+    check("cookie not forwarded", not has_header(x.text, "Cookie"))
+
+
+def test_auth_and_cookies() -> None:
+    r: Response = get(BASE + "/echo", auth=("aladdin", "opensesame"))
+    check("basic auth", has_line(r.text, "Authorization: Basic YWxhZGRpbjpvcGVuc2VzYW1l"))
+    u: Response = get("http://aladdin:opensesame@127.0.0.1:18765/echo")
+    check("auth from url", has_line(u.text, "Authorization: Basic YWxhZGRpbjpvcGVuc2VzYW1l") and u.url == BASE + "/echo")
+
+    s: Session = Session(headers={"X-Session": "1"}, params={"s": "1"})
+    s.get(BASE + "/setcookie")
+    check("jar", s.cookies.get("a") == "1" and s.cookies.get("scoped") == "3")
+    e: Response = s.get(BASE + "/echo")
+    check("cookies sent", has_line(e.text, "Cookie: a=1; b=2"))
+    check("session header", has_line(e.text, "X-Session: 1"))
+    check("session params", e.text.startswith("GET /echo?s=1 "))
+    only: Response = s.get(BASE + "/only/x")
+    check("path cookie", has_line(only.text, "Cookie: scoped=3; a=1; b=2"))
+    other: Response = s.get("http://localhost:18765/echo")
+    check("host-only cookies stay", not has_header(other.text, "Cookie"))
+    s.cookies.set("manual", "m")
+    m: Response = s.get(BASE + "/echo", cookies={"once": "o"})
+    check("manual and per-request", has_line(m.text, "Cookie: a=1; b=2; manual=m; once=o"))
+    n: Response = s.get(BASE + "/echo")
+    check("per-request not kept", has_line(n.text, "Cookie: a=1; b=2; manual=m"))
+    s.cookies.delete("a")
+    s.cookies.delete("manual")
+    d: Response = s.get(BASE + "/echo")
+    check("delete cookie", has_line(d.text, "Cookie: b=2"))
+    s.cookies.set("b", "mine")
+    w: Response = s.get(BASE + "/echo")
+    check("assigned value replaces", has_line(w.text, "Cookie: b=mine"))
+    s.get(BASE + "/setcookie")
+    y: Response = s.get(BASE + "/echo")
+    check("server value replaces", has_line(y.text, "Cookie: a=1; b=2"))
+    s.cookies.clear()
+    hop: Response = s.get(BASE + "/cookie-redirect")
+    check("cookie set on a redirect", has_line(hop.text, "Cookie: hop=yes") and hop.cookies["hop"] == "yes")
+    s.close()
+    again: Response = s.get(BASE + "/echo")
+    check("usable after close", again.status_code == 200)
+    s.close()
+
+    opts: Session = Session(cookies={"k": "v"}, auth=("u", "p"), proxy=BASE)
+    via: Response = opts.get("http://no-such-host.invalid/echo")
+    check("session defaults", via.text.startswith("GET http://no-such-host.invalid/echo ") and has_line(via.text, "Cookie: k=v") and has_header(via.text, "Authorization"))
+    opts.cookies.clear()
+    opts.cookies.set("d", "4", domain="example.invalid")
+    inside: Response = opts.get("http://sub.example.invalid/echo")
+    check("domain cookie on a subdomain", has_line(inside.text, "Cookie: d=4"))
+    outside: Response = opts.get("http://other.invalid/echo")
+    check("domain cookie stays", not has_header(outside.text, "Cookie") and len(opts.cookies) == 1 and len(opts.cookies.all()) == 1)
+    opts.close()
+    ref: Response = request("GET", BASE + "/echo", referer="http://from.invalid/", http_version="v1")
+    check("referer and v1", has_line(ref.text, "Referer: http://from.invalid/") and ref.text.find("HTTP/1.1") > 0)
+
+    base: Session = Session(base_url=BASE)
+    check("base_url", base.get("/echo").text.startswith("GET /echo "))
+    base.close()
+
+
+def test_proxy_and_errors() -> None:
+    r: Response = get("http://no-such-host.invalid/echo", proxy=BASE)
+    check("proxy absolute form", r.text.startswith("GET http://no-such-host.invalid/echo HTTP/1.1"))
+    q: Response = get("http://no-such-host.invalid/echo", proxies={"http": "http://pu:pp@127.0.0.1:18765"})
+    check("proxies and proxy auth", has_line(q.text, "Proxy-Authorization: Basic cHU6cHA="))
+
+    refused: int = 0
+    try:
+        get("http://127.0.0.1:1/")
+    except ConnectError as error:
+        refused = error.code
+    check("connection refused", refused == 7)
+    slow: int = 0
+    try:
+        get(BASE + "/slow", timeout=0.3)
+    except Timeout as error2:
+        slow = error2.code
+    check("timeout", slow == 28)
+    for url in ["ftp://example.invalid/", "not a url", "http://", "file:///C:/x"]:
+        refused_url: bool = False
+        try:
+            get(url)
+        except InvalidURL:
+            refused_url = True
+        check("invalid url " + url, refused_url)
+    injected: bool = False
+    try:
+        get(BASE + "/echo", headers={"X-A": "1\r\nX-B: 2"})
+    except InvalidURL:
+        injected = True
+    check("header injection refused", injected)
+
+
+def main() -> None:
+    test_basic()
+    test_default_browser_headers()
+    test_bodies()
+    test_responses()
+    test_redirects()
+    test_auth_and_cookies()
+    test_proxy_and_errors()
+    print("offline tests: " + str(_passed) + " passed, " + str(_failed) + " failed")
+    if _failed > 0:
+        raise RequestException("tests failed")
+
+
+main()

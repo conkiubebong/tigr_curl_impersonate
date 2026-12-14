@@ -1,0 +1,23 @@
+{
+  "name": "tigr_curl_impersonate",
+  "description": "curl_cffi-style HTTP client for Tigr with real browser TLS and HTTP/2 impersonation through libcurl-impersonate.",
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "date": "2026-12-15",
+      "dependencies": {
+        "tigr_url": "v0.2.0",
+        "tigr_json": "v0.3.1",
+        "tigr_cookie": "v0.1.0",
+        "tigr_charset": "v0.1.0",
+        "tigr_process": "v0.3.0"
+      }
+    }
+  },
+  "imports": [
+    "curl_impersonate"
+  ],
+  "verified_targets": [
+    "windows-x64"
+  ]
+}

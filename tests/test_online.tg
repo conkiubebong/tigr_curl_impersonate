@@ -1,0 +1,106 @@
+# Online tests: fingerprints seen by public echo services, certificate verification, HTTP/2
+# and HTTP/3. Sends nothing but the requests themselves. The echoed client address is never
+# printed.
+
+from curl_impersonate import Response, Session, SSLError, get, request
+from tigr_json_value import SjVal, sj_get
+
+_passed: int = 0
+_failed: int = 0
+
+
+def check(name: str, condition: bool) -> None:
+    global _passed
+    global _failed
+    if condition:
+        _passed += 1
+    else:
+        _failed += 1
+        print("FAIL " + name)
+
+
+class Print:
+    ja4: str
+    akamai: str
+    agent: str
+    version: str
+
+    def __init__(self) -> None:
+        self.ja4 = ""
+        self.akamai = ""
+        self.agent = ""
+        self.version = ""
+
+
+def fingerprint(target: str) -> Print:
+    r: Response = get("https://tls.peet.ws/api/all", impersonate=target)
+    j: SjVal = r.json()
+    out: Print = Print()
+    out.ja4 = sj_get(sj_get(j, "tls"), "ja4").s
+    out.akamai = sj_get(sj_get(j, "http2"), "akamai_fingerprint").s
+    out.agent = sj_get(j, "user_agent").s
+    out.version = r.http_version
+    label: str = target
+    if label == "":
+        label = "(none)"
+    print(label + "  ja4=" + out.ja4 + "  h2=" + out.akamai)
+    return out
+
+
+def main() -> None:
+    plain: Print = fingerprint("")
+    chrome: Print = fingerprint("chrome")
+    firefox: Print = fingerprint("firefox")
+    safari: Print = fingerprint("safari")
+    check("http/2", chrome.version == "2" and plain.version == "2")
+    check("chrome differs from none", chrome.ja4 != plain.ja4)
+    check("firefox differs from chrome", firefox.ja4 != chrome.ja4 and firefox.akamai != chrome.akamai)
+    check("safari differs", safari.ja4 != chrome.ja4 and safari.ja4 != firefox.ja4)
+    check("chrome ciphers", chrome.ja4.startswith("t13d1517h2_8daaf6152771_"))
+    check("chrome agent", chrome.agent.find("Chrome/154") > 0)
+    check("firefox agent", firefox.agent.find("Firefox/160") > 0)
+    check("no agent without impersonate", plain.agent == "")
+
+    second: Response = get("https://tls.browserleaks.com/json", impersonate="chrome")
+    other_ja4: str = sj_get(second.json(), "ja4").s
+    print("browserleaks chrome ja4=" + other_ja4)
+    check("second service agrees", other_ja4 == chrome.ja4)
+
+    for url in ["https://expired.badssl.com/", "https://self-signed.badssl.com/", "https://wrong.host.badssl.com/"]:
+        code: int = 0
+        try:
+            get(url)
+        except SSLError as error:
+            code = error.code
+        check("rejected " + url, code != 0)
+    check("verify=False", get("https://self-signed.badssl.com/", verify=False).status_code == 200)
+
+    bundle: int = 0
+    try:
+        request("GET", "https://github.com/", ca_bundle="C:\\no\\such\\ca.pem")
+    except SSLError as error2:
+        bundle = error2.code
+    check("unreadable ca_bundle", bundle != 0)
+
+    s: Session = Session(impersonate="chrome")
+    check("session first", s.get("https://tls.browserleaks.com/json").status_code == 200)
+    check("session reused connection", s.get("https://tls.browserleaks.com/json").status_code == 200)
+    check("https redirect", s.get("https://github.com/lexiforest").status_code == 200)
+    s.close()
+
+    mixed: Session = Session(impersonate="chrome")
+    one: SjVal = mixed.get("https://tls.peet.ws/api/all").json()
+    two: SjVal = mixed.get("https://tls.peet.ws/api/all", impersonate="firefox").json()
+    check("changing the target changes the fingerprint", sj_get(sj_get(one, "tls"), "ja4").s == chrome.ja4 and sj_get(sj_get(two, "tls"), "ja4").s == firefox.ja4)
+    mixed.close()
+
+    h3: Response = request("GET", "https://cloudflare-quic.com/", impersonate="chrome", http_version="v3only")
+    print("http/3 status " + str(h3.status_code) + " version " + h3.http_version)
+    check("http/3", h3.status_code == 200 and h3.http_version == "3")
+
+    print("online tests: " + str(_passed) + " passed, " + str(_failed) + " failed")
+    if _failed > 0:
+        raise SSLError("tests failed")
+
+
+main()

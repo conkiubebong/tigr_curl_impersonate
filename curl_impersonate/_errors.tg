@@ -1,0 +1,77 @@
+"""Exceptions of curl_impersonate. Every one of them is a RequestException."""
+
+
+class RequestException(Exception):
+    """Base class. `code` is the libcurl CURLcode, or 0 when the module itself refused."""
+    code: int
+
+    def __init__(self, message: str, code: int = 0) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class Timeout(RequestException):
+    """The transfer did not finish within the timeout."""
+
+    def __init__(self, message: str, code: int = 0) -> None:
+        super().__init__(message, code)
+
+
+class ConnectError(RequestException):
+    """The host could not be resolved or connected to (curl_cffi: ConnectionError)."""
+
+    def __init__(self, message: str, code: int = 0) -> None:
+        super().__init__(message, code)
+
+
+class SSLError(RequestException):
+    """TLS handshake or certificate verification failed."""
+
+    def __init__(self, message: str, code: int = 0) -> None:
+        super().__init__(message, code)
+
+
+class ProxyError(RequestException):
+    """The proxy could not be resolved, or refused the connection."""
+
+    def __init__(self, message: str, code: int = 0) -> None:
+        super().__init__(message, code)
+
+
+class InvalidURL(RequestException):
+    """Not an http or https URL, or a header holds a forbidden character."""
+
+    def __init__(self, message: str, code: int = 0) -> None:
+        super().__init__(message, code)
+
+
+class TooManyRedirects(RequestException):
+    """More than `max_redirects` redirects."""
+
+    def __init__(self, message: str, code: int = 0) -> None:
+        super().__init__(message, code)
+
+
+class ImpersonateError(RequestException):
+    """The backend does not know the impersonation target."""
+
+    def __init__(self, message: str, code: int = 0) -> None:
+        super().__init__(message, code)
+
+
+class BackendError(RequestException):
+    """The backend library could not be loaded or is not usable."""
+
+    def __init__(self, message: str, code: int = 0) -> None:
+        super().__init__(message, code)
+
+
+class HTTPError(RequestException):
+    """Raised by Response.raise_for_status(). `status_code` is the HTTP status."""
+    status_code: int
+    url: str
+
+    def __init__(self, message: str, status_code: int = 0, url: str = "") -> None:
+        super().__init__(message, 0)
+        self.status_code = status_code
+        self.url = url

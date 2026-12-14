@@ -1,0 +1,22 @@
+from curl_impersonate import RequestException, Response, Session
+from tigr_json_value import SjVal, sj_map, sj_set, sj_str
+
+
+def main() -> None:
+    s: Session = Session(impersonate="firefox", timeout=20.0)
+    try:
+        s.get("https://httpbin.org/cookies/set/visited/yes")
+        print("cookie:", s.cookies.get("visited"))
+
+        value: SjVal = sj_map()
+        sj_set(value, "greeting", sj_str("hello"))
+        r: Response = s.post("https://httpbin.org/post", params={"page": "2"}, json=value)
+        r.raise_for_status()
+        print(r.status_code, r.url)
+    except RequestException as error:
+        print("request failed:", str(error))
+    finally:
+        s.close()
+
+
+main()

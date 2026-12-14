@@ -1,0 +1,172 @@
+"""Linux x86-64 binding of libcurl-impersonate.
+
+The library is an ordinary ELF dependency named libcurl-impersonate.so.4, found by the
+dynamic loader (LD_LIBRARY_PATH or the system library directories). Tigr has no C callbacks
+on Linux, so libcurl writes into two open_memstream buffers instead.
+"""
+
+import mem
+from ._curl import CurlApi
+
+_OPT_WRITEDATA: int = 10001
+_OPT_HEADERDATA: int = 10029
+
+
+@extern("C", dll="libcurl-impersonate.so.4")
+def curl_global_init(flags: int) -> i32:
+    pass
+
+
+@extern("C", dll="libcurl-impersonate.so.4")
+def curl_easy_init() -> int:
+    pass
+
+
+@extern("C", dll="libcurl-impersonate.so.4")
+def curl_easy_reset(h: int) -> None:
+    pass
+
+
+@extern("C", dll="libcurl-impersonate.so.4")
+def curl_easy_cleanup(h: int) -> None:
+    pass
+
+
+@extern("C", dll="libcurl-impersonate.so.4")
+def curl_easy_setopt(h: int, option: i32, value: int) -> i32:
+    pass
+
+
+@extern("C", dll="libcurl-impersonate.so.4")
+def curl_easy_impersonate(h: int, target: int, default_headers: i32) -> i32:
+    pass
+
+
+@extern("C", dll="libcurl-impersonate.so.4")
+def curl_slist_append(head: int, line: int) -> int:
+    pass
+
+
+@extern("C", dll="libcurl-impersonate.so.4")
+def curl_slist_free_all(head: int) -> None:
+    pass
+
+
+@extern("C", dll="libcurl-impersonate.so.4")
+def curl_easy_perform(h: int) -> i32:
+    pass
+
+
+@extern("C", dll="libcurl-impersonate.so.4")
+def curl_easy_getinfo(h: int, info: i32, out: int) -> i32:
+    pass
+
+
+@extern("C", dll="libcurl-impersonate.so.4")
+def curl_easy_strerror(code: i32) -> int:
+    pass
+
+
+@extern("C", dll="libcurl-impersonate.so.4")
+def curl_version() -> int:
+    pass
+
+
+@extern("C", dll="libc.so.6")
+def open_memstream(buffer: int, size: int) -> int:
+    pass
+
+
+@extern("C", dll="libc.so.6")
+def fclose(stream: int) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so.6")
+def free(address: int) -> None:
+    pass
+
+
+class _Stream:
+    """A growing memory buffer behind a FILE*."""
+    state: int   # two words: the buffer address and its size
+    file: int
+
+    def __init__(self) -> None:
+        self.state = 0
+        self.file = 0
+
+    def open(self) -> int:
+        self.state = mem.alloc(16)
+        self.file = open_memstream(self.state, self.state + 8)
+        return self.file
+
+    def take(self) -> list[u8]:
+        out: list[u8] = []
+        if self.file == 0:
+            return out
+        fclose(self.file)   # publishes the address and size
+        data: int = mem.read_u64(self.state)
+        size: int = mem.read_u64(self.state + 8)
+        for i in range(size):
+            out.append(u8(mem.read_u8(data + i)))
+        free(data)
+        mem.free(self.state)
+        self.file = 0
+        self.state = 0
+        return out
+
+
+class LinuxCurlApi(CurlApi):
+    head_stream: _Stream
+    body_stream: _Stream
+
+    def __init__(self) -> None:
+        self.head_stream = _Stream()
+        self.body_stream = _Stream()
+
+    def load(self) -> None:
+        curl_global_init(3)
+
+    def easy_init(self) -> int:
+        return curl_easy_init()
+
+    def easy_reset(self, h: int) -> None:
+        curl_easy_reset(h)
+
+    def easy_cleanup(self, h: int) -> None:
+        curl_easy_cleanup(h)
+
+    def setopt(self, h: int, option: int, value: int) -> int:
+        return int(curl_easy_setopt(h, i32(option), value))
+
+    def impersonate(self, h: int, target: int, default_headers: int) -> int:
+        return int(curl_easy_impersonate(h, target, i32(default_headers)))
+
+    def slist_append(self, head: int, line: int) -> int:
+        return curl_slist_append(head, line)
+
+    def slist_free(self, head: int) -> None:
+        curl_slist_free_all(head)
+
+    def perform(self, h: int) -> int:
+        return int(curl_easy_perform(h))
+
+    def getinfo(self, h: int, info: int, out: int) -> int:
+        return int(curl_easy_getinfo(h, i32(info), out))
+
+    def strerror(self, code: int) -> int:
+        return curl_easy_strerror(i32(code))
+
+    def version(self) -> int:
+        return curl_version()
+
+    def attach_sinks(self, h: int) -> None:
+        self.setopt(h, _OPT_HEADERDATA, self.head_stream.open())
+        self.setopt(h, _OPT_WRITEDATA, self.body_stream.open())
+
+    def take_headers(self) -> list[u8]:
+        return self.head_stream.take()
+
+    def take_body(self) -> list[u8]:
+        return self.body_stream.take()

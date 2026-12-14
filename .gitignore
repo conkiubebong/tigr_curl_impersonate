@@ -1,0 +1,11 @@
+__tgcache__/
+modules/
+work/
+planning/
+target/
+*.exe
+*.zip
+*.dll
+*.so
+*.so.*
+*.tar.gz

@@ -1,0 +1,21 @@
+"""Linux x86-64: call use_linux() once, before the first request or Session.
+
+    from curl_impersonate import get
+    from curl_impersonate.linux import use_linux
+
+    use_linux()
+"""
+
+from ._backend import Backend, BackendFactory
+from ._curl import CurlBackend
+from ._curl_linux import LinuxCurlApi
+from ._session import set_backend_factory
+
+
+class LinuxBackendFactory(BackendFactory):
+    def create(self) -> Backend:
+        return CurlBackend(LinuxCurlApi())
+
+
+def use_linux() -> None:
+    set_backend_factory(LinuxBackendFactory())

@@ -1,0 +1,287 @@
+"""Headers, Cookies and Response."""
+
+import time
+from charset import decode as charset_decode
+from cookie import Cookie, CookieJar, PublicSuffixList, ok_cookie, parse_set_cookie
+from tigr_json_value import SjVal, SjResult, sj_parse
+from ._errors import HTTPError, RequestException
+
+
+class Headers:
+    """An ordered, case-insensitive multimap of header fields."""
+    names: list[str]
+    values: list[str]
+
+    def __init__(self) -> None:
+        self.names = []
+        self.values = []
+
+    def add(self, name: str, value: str) -> None:
+        """Append a field, keeping any with the same name."""
+        self.names.append(name)
+        self.values.append(value)
+
+    def remove(self, name: str) -> None:
+        """Drop every field called `name`."""
+        low: str = name.lower()
+        names: list[str] = []
+        values: list[str] = []
+        for i in range(len(self.names)):
+            if self.names[i].lower() != low:
+                names.append(self.names[i])
+                values.append(self.values[i])
+        self.names = names
+        self.values = values
+
+    def set(self, name: str, value: str) -> None:
+        """Replace every field called `name` with one."""
+        low: str = name.lower()
+        for i in range(len(self.names)):
+            if self.names[i].lower() == low:
+                self.remove(name)
+                self.names.insert(i, name)
+                self.values.insert(i, value)
+                return
+        self.add(name, value)
+
+    def get_list(self, name: str) -> list[str]:
+        """The values of every field called `name`, in order."""
+        low: str = name.lower()
+        out: list[str] = []
+        for i in range(len(self.names)):
+            if self.names[i].lower() == low:
+                out.append(self.values[i])
+        return out
+
+    def get(self, name: str, default: str = "") -> str:
+        """The value of `name`; repeated fields are joined with ", "."""
+        found: list[str] = self.get_list(name)
+        if len(found) == 0:
+            return default
+        return ", ".join(found)
+
+    def items(self) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        for i in range(len(self.names)):
+            out.append((self.names[i], self.values[i]))
+        return out
+
+    def copy(self) -> Headers:
+        out: Headers = Headers()
+        for i in range(len(self.names)):
+            out.add(self.names[i], self.values[i])
+        return out
+
+    def __contains__(self, name: str) -> bool:
+        return len(self.get_list(name)) > 0
+
+    def __getitem__(self, name: str) -> str:
+        if len(self.get_list(name)) == 0:
+            raise RequestException("no header " + name)
+        return self.get(name)
+
+    def __setitem__(self, name: str, value: str) -> None:
+        self.set(name, value)
+
+    def __len__(self) -> int:
+        return len(self.names)
+
+
+class Cookies:
+    """The cookies of a Session.
+
+    Cookies set by servers are kept in a tigr-cookie CookieJar and sent only where their
+    host, Domain, Path and Secure attributes allow. A value set without a domain goes to the
+    host of each request's URL, but not along a redirect to another host."""
+    jar: CookieJar
+    loose: dict[str, str]
+
+    def __init__(self, psl: PublicSuffixList) -> None:
+        self.jar = CookieJar(psl)
+        self.loose = {}
+
+    def set(self, name: str, value: str, domain: str = "", path: str = "/") -> None:
+        """Store a cookie. With a domain it follows the usual rules, including subdomains.
+        Without one it replaces every stored cookie of that name."""
+        if domain == "":
+            self.delete(name)
+            self.loose[name] = value
+            return
+        host: str = domain
+        if host.startswith("."):
+            host = host[1:]
+        c: Cookie = Cookie(name, value)
+        c.domain = domain
+        c.path = path
+        self.jar.add("https://" + host + path, c, int(time.time()))
+
+    def get(self, name: str, default: str = "") -> str:
+        """The value of a cookie called `name`, whatever its domain."""
+        if name in self.loose:
+            return self.loose[name]
+        for c in self.jar.cookies_list:
+            if c.name == name:
+                return c.value
+        return default
+
+    def get_dict(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for c in self.jar.cookies_list:
+            out[c.name] = c.value
+        for name in self.loose.keys():
+            out[name] = self.loose[name]
+        return out
+
+    def all(self) -> list[Cookie]:
+        """The stored cookies with their attributes (domain-less ones are not included)."""
+        out: list[Cookie] = []
+        for c in self.jar.cookies_list:
+            out.append(c)
+        return out
+
+    def delete(self, name: str) -> None:
+        if name in self.loose:
+            del self.loose[name]
+        i: int = 0
+        while i < len(self.jar.cookies_list):
+            if self.jar.cookies_list[i].name == name:
+                self.jar.cookies_list.pop(i)
+            else:
+                i += 1
+
+    def clear(self) -> None:
+        self.loose = {}
+        self.jar.cookies_list = []
+
+    def __len__(self) -> int:
+        return len(self.get_dict())
+
+    def __contains__(self, name: str) -> bool:
+        return name in self.get_dict()
+
+    def header_for(self, url: str, own: dict[str, str], own_host: bool) -> str:
+        """The Cookie header for one hop. `own` are the cookies of this request only; they
+        and the domain-less ones are sent when `own_host` (the host the caller asked for)."""
+        now: int = int(time.time())
+        parts: list[str] = []
+        named: dict[str, str] = {}
+        for c in self.jar.cookies(url, now):
+            if own_host and c.name in own:
+                continue
+            pair: str = c.pair()
+            if pair != "":
+                parts.append(pair)
+                named[c.name] = c.value
+        if own_host:
+            for name in self.loose.keys():
+                if name not in named and name not in own:
+                    parts.append(name + "=" + self.loose[name])
+            for name2 in own.keys():
+                parts.append(name2 + "=" + own[name2])
+        return "; ".join(parts)
+
+    def receive(self, url: str, set_cookie: list[str]) -> None:
+        """Process the Set-Cookie fields of a response to `url`."""
+        if len(set_cookie) == 0:
+            return
+        self.jar.set_cookies(url, set_cookie, int(time.time()))
+        # A server's cookie replaces a domain-less one of the same name.
+        for line in set_cookie:
+            c: Cookie = parse_set_cookie(line)
+            if ok_cookie(c) and c.name in self.loose:
+                del self.loose[c.name]
+
+
+def _charset_of(content_type: str) -> str:
+    low: str = content_type.lower()
+    at: int = low.find("charset=")
+    if at < 0:
+        return "utf-8"
+    name: str = low[at + 8:]
+    semi: int = name.find(";")
+    if semi >= 0:
+        name = name[:semi]
+    return name.strip().replace("\"", "")
+
+
+def decode_text(data: list[u8], encoding: str) -> str:
+    """Decode a body. utf-8 (and unknown names), latin-1 / windows-1252 and utf-16."""
+    name: str = encoding.lower()
+    target: str = ""
+    if name == "iso-8859-1" or name == "latin-1" or name == "latin1" or name == "windows-1252" or name == "cp1252" or name == "us-ascii":
+        target = "windows-1252"
+    elif name == "utf-16" or name == "utf-16le":
+        target = "UTF-16LE"
+    elif name == "utf-16be":
+        target = "UTF-16BE"
+    if target != "":
+        wide: list[int] = []
+        for b in data:
+            wide.append(int(b))
+        return charset_decode(wide, target)
+    # decode_utf8 stops at a 0 byte, so decode the pieces between them.
+    pieces: list[str] = []
+    part: list[u8] = []
+    for b2 in data:
+        if int(b2) == 0:
+            pieces.append(part.decode_utf8())
+            part = []
+        else:
+            part.append(b2)
+    pieces.append(part.decode_utf8())
+    return "\0".join(pieces)
+
+
+class Response:
+    """An HTTP response. `content` holds the body after transfer decompression."""
+    status_code: int
+    reason: str
+    url: str                  # the final URL
+    method: str               # the method of the last request sent
+    http_version: str         # "1.0", "1.1", "2", "3"
+    headers: Headers
+    content: list[u8]
+    cookies: dict[str, str]   # cookies set by this request, redirects included
+    encoding: str
+    elapsed: float            # seconds, redirects included
+    primary_ip: str
+    redirect_count: int
+    history: list[Response]   # the redirect responses, oldest first
+
+    def __init__(self) -> None:
+        self.status_code = 0
+        self.reason = ""
+        self.url = ""
+        self.method = ""
+        self.http_version = ""
+        self.headers = Headers()
+        self.content = []
+        self.cookies = {}
+        self.encoding = "utf-8"
+        self.elapsed = 0.0
+        self.primary_ip = ""
+        self.redirect_count = 0
+        self.history = []
+
+    @property
+    def ok(self) -> bool:
+        return self.status_code < 400
+
+    @property
+    def text(self) -> str:
+        return decode_text(self.content, self.encoding)
+
+    def detect_encoding(self) -> None:
+        self.encoding = _charset_of(self.headers.get("content-type"))
+
+    def json(self) -> SjVal:
+        """The body as a tigr-json value tree. Raises RequestException if it is not JSON."""
+        r: SjResult = sj_parse(self.text)
+        if not r.ok:
+            raise RequestException("the response body is not JSON")
+        return r.val
+
+    def raise_for_status(self) -> None:
+        """Raise HTTPError for a 4xx or 5xx status."""
+        if self.status_code >= 400:
+            raise HTTPError("HTTP Error " + str(self.status_code) + ": " + self.reason + " for url: " + self.url, self.status_code, self.url)

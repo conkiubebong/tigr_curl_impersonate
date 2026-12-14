@@ -1,0 +1,43 @@
+# How the DLL is found: a wrong path is a catchable BackendError.
+
+from curl_impersonate import BackendError, Response, Session, get, library_path, set_library_path
+from proc_windows import proc_getenv
+
+_failed: int = 0
+
+
+def check(name: str, condition: bool) -> None:
+    global _failed
+    if not condition:
+        _failed += 1
+        print("FAIL " + name)
+
+
+def refused(path: str) -> bool:
+    set_library_path(path)
+    try:
+        get("http://127.0.0.1:1/")
+    except BackendError:
+        return True
+    return False
+
+
+def main() -> None:
+    real: str = proc_getenv("CURL_IMPERSONATE_DLL")
+    check("missing file", refused("C:\\no\\such\\libcurl-impersonate.dll"))
+    check("relative path refused", refused("libcurl-impersonate.dll"))
+    check("another DLL refused", refused("C:\\Windows\\System32\\kernel32.dll"))
+    check("nothing loaded", library_path() == "")
+    set_library_path("")
+    s: Session = Session()
+    v: str = s.backend.version()
+    check("loaded from the environment", library_path() != "" and library_path().lower() == real.replace("/", "\\").lower())
+    check("version text", v.find("curl-impersonate/") >= 0 and v.find("BoringSSL") >= 0)
+    print(v)
+    s.close()
+    print("loading tests: " + str(6 - _failed) + " passed, " + str(_failed) + " failed")
+    if _failed > 0:
+        raise BackendError("tests failed")
+
+
+main()

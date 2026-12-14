@@ -1,0 +1,27 @@
+"""Impersonation target names. The alias table follows curl_cffi's REAL_TARGET_MAP.
+
+The concrete names (chrome146, firefox147, ...) are whatever the backend knows; an unknown
+one makes the backend refuse the request with ImpersonateError.
+"""
+
+
+def resolve_target(name: str) -> str:
+    """The concrete target for `name`: "chrome" -> "chrome154". "" and "none" mean off."""
+    low: str = name.lower()
+    if low == "" or low == "none":
+        return ""
+    if low == "chrome":
+        return "chrome154"
+    if low == "edge":
+        return "edge101"
+    if low == "safari" or low == "safari_beta":
+        return "safari270"
+    if low == "safari_ios" or low == "safari_ios_beta":
+        return "safari270_ios"
+    if low == "chrome_android":
+        return "chrome131_android"
+    if low == "firefox":
+        return "firefox160"
+    if low == "tor":
+        return "tor145"
+    return low

@@ -1,0 +1,102 @@
+"""The boundary between the public API and whatever performs the HTTP exchange.
+
+A backend sends ONE request and returns ONE response. Redirects, cookies, parameters,
+authorization across origins and error classes live above this boundary, so a second
+backend (a pure-Tigr TLS and HTTP stack) only has to implement `Backend`.
+"""
+
+
+class WireRequest:
+    """One HTTP exchange, fully decided by the caller."""
+    method: str
+    url: str                  # normalized http(s) URL without credentials or fragment
+    header_names: list[str]   # the caller's headers, in order
+    header_values: list[str]  # "" sends an empty header
+    remove_headers: list[str] # names the backend must not send, even from its own defaults
+    body: list[u8]
+    has_body: bool
+    cookie: str               # value of the Cookie header, "" for none
+    username: str             # HTTP basic auth, "" for none
+    password: str
+    proxy: str                # "" leaves the choice to the backend
+    proxy_username: str
+    proxy_password: str
+    impersonate: str          # a concrete target name, "" for off
+    default_headers: bool     # send the impersonated browser's default headers
+    timeout_ms: int           # whole exchange; 0 for no limit
+    verify: bool
+    ca_bundle: str            # PEM file, "" for the system trust store
+    http_version: str         # "", "v1", "v2", "v2tls", "v3", "v3only"
+
+    def __init__(self) -> None:
+        self.method = "GET"
+        self.url = ""
+        self.header_names = []
+        self.header_values = []
+        self.remove_headers = []
+        self.body = []
+        self.has_body = False
+        self.cookie = ""
+        self.username = ""
+        self.password = ""
+        self.proxy = ""
+        self.proxy_username = ""
+        self.proxy_password = ""
+        self.impersonate = ""
+        self.default_headers = True
+        self.timeout_ms = 30000
+        self.verify = True
+        self.ca_bundle = ""
+        self.http_version = ""
+
+
+class WireResponse:
+    """What a backend got. `error` is 0 on success, else a libcurl CURLcode value
+    (other backends use the same numbers so the public error classes stay the same), or -1
+    for an unknown impersonation target."""
+    error: int
+    message: str
+    status: int
+    reason: str
+    http_version: str         # "1.0", "1.1", "2", "3"
+    header_names: list[str]   # in wire order, repeated names kept
+    header_values: list[str]
+    body: list[u8]
+    primary_ip: str
+
+    def __init__(self) -> None:
+        self.error = 0
+        self.message = ""
+        self.status = 0
+        self.reason = ""
+        self.http_version = ""
+        self.header_names = []
+        self.header_values = []
+        self.body = []
+        self.primary_ip = ""
+
+
+class Backend:
+    """Base class of a backend. A backend may keep connections between calls."""
+
+    def perform(self, req: WireRequest) -> WireResponse:
+        """Do one exchange."""
+        res: WireResponse = WireResponse()
+        res.error = 2
+        res.message = "no backend"
+        return res
+
+    def close(self) -> None:
+        """Release connections and handles. The backend may be used again afterwards."""
+        pass
+
+    def version(self) -> str:
+        """Text naming the engine and its version."""
+        return ""
+
+
+class BackendFactory:
+    """Makes a backend for each new Session."""
+
+    def create(self) -> Backend:
+        return Backend()
