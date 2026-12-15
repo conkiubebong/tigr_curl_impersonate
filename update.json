@@ -1,6 +1,10 @@
 {
   "name": "tigr_curl_impersonate",
   "description": "curl_cffi-style HTTP client for Tigr with real browser TLS and HTTP/2 impersonation through libcurl-impersonate.",
+  "summary": "curl_cffi-style HTTP client that impersonates real browser TLS and HTTP/2 fingerprints through libcurl-impersonate.",
+  "domain": "http-web",
+  "use_when": "Send requests that must look like Chrome, Firefox or Safari at the TLS/HTTP2 level; otherwise use tigr_curl.",
+  "keywords": ["curl_cffi", "impersonate", "tls fingerprint", "ja3", "http2", "chrome", "anti-bot", "requests"],
   "latest": "v0.1.0",
   "versions": {
     "v0.1.0": {

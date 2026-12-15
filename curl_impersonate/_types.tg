@@ -90,7 +90,7 @@ class Headers:
 class Cookies:
     """The cookies of a Session.
 
-    Cookies set by servers are kept in a tigr-cookie CookieJar and sent only where their
+    Cookies set by servers are kept in a tigr_cookie CookieJar and sent only where their
     host, Domain, Path and Secure attributes allow. A value set without a domain goes to the
     host of each request's URL, but not along a redirect to another host."""
     jar: CookieJar
@@ -275,7 +275,7 @@ class Response:
         self.encoding = _charset_of(self.headers.get("content-type"))
 
     def json(self) -> SjVal:
-        """The body as a tigr-json value tree. Raises RequestException if it is not JSON."""
+        """The body as a tigr_json value tree. Raises RequestException if it is not JSON."""
         r: SjResult = sj_parse(self.text)
         if not r.ok:
             raise RequestException("the response body is not JSON")
